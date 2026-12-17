@@ -73,7 +73,8 @@ func TestOlmMachineOlmMegolmSessions(t *testing.T) {
 	machineIn := newMachine(t, "user2")
 
 	// generate OTKs for receiving machine
-	otks := machineIn.account.getOneTimeKeys("user2", "device2", 0)
+	otks, err := machineIn.account.getOneTimeKeys("user2", "device2", 0)
+	require.NoError(t, err)
 	var otk mautrix.OneTimeKey
 	for _, otkTmp := range otks {
 		// take first OTK

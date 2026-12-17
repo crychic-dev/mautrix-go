@@ -405,6 +405,8 @@ type OTKCount struct {
 	// For appservice OTK counts only: the user ID in question
 	UserID   id.UserID   `json:"-"`
 	DeviceID id.DeviceID `json:"-"`
+	// For appservice OTK counts only: the device's unused fallback key types, if the server sent them
+	UnusedFallbackKeyTypes *[]id.KeyAlgorithm `json:"-"`
 }
 
 func (oc OTKCount) IsZero() bool {
