@@ -107,21 +107,65 @@ func (account *OlmAccount) getInitialKeys(userID id.UserID, deviceID id.DeviceID
 	return deviceKeys
 }
 
-func (account *OlmAccount) getOneTimeKeys(userID id.UserID, deviceID id.DeviceID, currentOTKCount int) map[id.KeyID]mautrix.OneTimeKey {
-	newCount := int(account.Internal.MaxNumberOfOneTimeKeys()/2) - currentOTKCount
-	if newCount > 0 {
-		account.Internal.GenOneTimeKeys(uint(newCount))
-	}
-	oneTimeKeys := make(map[id.KeyID]mautrix.OneTimeKey)
+func (account *OlmAccount) getOneTimeKeys(userID id.UserID, deviceID id.DeviceID, currentOTKCount int) (map[id.KeyID]mautrix.OneTimeKey, error) {
 	internalKeys, err := account.Internal.OneTimeKeys()
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
+	// A failed upload leaves its keys unpublished. Only generate the remaining deficit.
+	missing := int(account.Internal.MaxNumberOfOneTimeKeys()/2) - currentOTKCount - len(internalKeys)
+	if missing > 0 {
+		if err = account.Internal.GenOneTimeKeys(uint(missing)); err != nil {
+			return nil, err
+		}
+		internalKeys, err = account.Internal.OneTimeKeys()
+		if err != nil {
+			return nil, err
+		}
+	}
+	oneTimeKeys := make(map[id.KeyID]mautrix.OneTimeKey, len(internalKeys))
 	for keyID, key := range internalKeys {
 		key := mautrix.OneTimeKey{Key: key, IsSigned: true}
-		signature, _ := account.SignJSON(&key)
+		signature, err := account.SignJSON(&key)
+		if err != nil {
+			return nil, err
+		}
 		key.Signatures = signatures.NewSingleSignature(userID, id.KeyAlgorithmEd25519, deviceID.String(), signature)
 		oneTimeKeys[id.NewKeyID(id.KeyAlgorithmSignedCurve25519, keyID)] = key
 	}
-	return oneTimeKeys
+	return oneTimeKeys, nil
+}
+
+// getFallbackKey returns the signed current fallback key if it hasn't been
+// published yet, after generating a new one if generate is set. A fallback
+// key that was generated but never uploaded is returned again instead of
+// being replaced.
+func (account *OlmAccount) getFallbackKey(userID id.UserID, deviceID id.DeviceID, generate bool) (map[id.KeyID]mautrix.OneTimeKey, error) {
+	unpublished, err := account.Internal.FallbackKeyUnpublished()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get unpublished fallback key: %w", err)
+	}
+	if len(unpublished) == 0 && generate {
+		if err = account.Internal.GenFallbackKey(); err != nil {
+			return nil, fmt.Errorf("failed to generate fallback key: %w", err)
+		}
+		if unpublished, err = account.Internal.FallbackKeyUnpublished(); err != nil {
+			return nil, fmt.Errorf("failed to get new fallback key: %w", err)
+		}
+	}
+	if len(unpublished) == 0 {
+		return nil, nil
+	}
+	fallbackKeys := make(map[id.KeyID]mautrix.OneTimeKey, len(unpublished))
+	isFallback := true
+	for keyID, key := range unpublished {
+		key := mautrix.OneTimeKey{Key: key, Fallback: &isFallback, IsSigned: true}
+		signature, err := account.SignJSON(&key)
+		if err != nil {
+			return nil, fmt.Errorf("failed to sign fallback key: %w", err)
+		}
+		key.Signatures = signatures.NewSingleSignature(userID, id.KeyAlgorithmEd25519, deviceID.String(), signature)
+		fallbackKeys[id.NewKeyID(id.KeyAlgorithmSignedCurve25519, keyID)] = key
+	}
+	return fallbackKeys, nil
 }

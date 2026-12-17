@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,6 +91,9 @@ type OlmMachine struct {
 	receivedOTKsForSelf atomic.Bool
 	repairingOTKs       atomic.Bool
 	otkRepairStarted    atomic.Bool
+	// Guarded by otkUploadLock.
+	lastFallbackUpload  time.Time
+	oldFallbackKeySince time.Time
 
 	CrossSigningKeys    *CrossSigningKeysCache
 	crossSigningPubkeys *CrossSigningPublicKeysCache
@@ -194,6 +198,9 @@ func (mach *OlmMachine) Load(ctx context.Context) (err error) {
 	}
 	if mach.account == nil {
 		mach.account = NewOlmAccount()
+	} else {
+		// Account pickles lack replacement timestamps. Allow a full grace period after restart.
+		mach.oldFallbackKeySince = time.Now()
 	}
 	zerolog.Ctx(ctx).Debug().
 		Str("machine_ptr", fmt.Sprintf("%p", mach)).
@@ -293,7 +300,9 @@ func (mach *OlmMachine) AddAppserviceListener(ep ASEventProcessor) {
 	ep.On(event.ToDeviceVerificationKey, mach.HandleToDeviceEvent)
 	ep.On(event.ToDeviceVerificationMAC, mach.HandleToDeviceEvent)
 	ep.On(event.ToDeviceVerificationCancel, mach.HandleToDeviceEvent)
-	ep.OnOTK(mach.HandleOTKCounts)
+	ep.OnOTK(func(ctx context.Context, count *mautrix.OTKCount) {
+		mach.HandleOTKCountsAndFallbackKeys(ctx, count, ptr.Val(count.UnusedFallbackKeyTypes))
+	})
 	ep.OnDeviceList(mach.HandleDeviceLists)
 	mach.Log.Debug().Msg("Added listeners for encryption data coming from appservice transactions")
 }
@@ -324,7 +333,29 @@ func (mach *OlmMachine) otkCountIsForCrossSigningKey(otkCount *mautrix.OTKCount)
 	return false
 }
 
+// oldFallbackKeyLifetime is how long the previous fallback key keeps working
+// after a new one replaces it, so that messages encrypted with a key claimed
+// just before the replacement still decrypt.
+const oldFallbackKeyLifetime = time.Hour
+
+// HandleOTKCounts handles the one-time key counts of a sync response. It
+// leaves the fallback key alone; use HandleOTKCountsAndFallbackKeys when the
+// response's unused fallback key types are known.
 func (mach *OlmMachine) HandleOTKCounts(ctx context.Context, otkCount *mautrix.OTKCount) {
+	mach.HandleOTKCountsAndFallbackKeys(ctx, otkCount, nil)
+}
+
+// HandleOTKCountsAndFallbackKeys handles the one-time key counts and the
+// unused fallback key types (MSC2732) of a sync response.
+//
+// unusedFallbackKeyTypes is the response's device_unused_fallback_key_types.
+// When it's nil, the server didn't send the field, either because it doesn't
+// support fallback keys or because the response didn't carry it, and the
+// fallback key is left alone. When it lacks signed_curve25519, the server has
+// no unused fallback key for this device, because none was uploaded yet or
+// another device has used it, so a new one is generated and uploaded.
+func (mach *OlmMachine) HandleOTKCountsAndFallbackKeys(ctx context.Context, otkCount *mautrix.OTKCount, unusedFallbackKeyTypes []id.KeyAlgorithm) {
+	observedAt := time.Now()
 	receivedOTKsForSelf := mach.receivedOTKsForSelf.Load()
 	if (len(otkCount.UserID) > 0 && otkCount.UserID != mach.Client.UserID) || (len(otkCount.DeviceID) > 0 && otkCount.DeviceID != mach.Client.DeviceID) {
 		if otkCount.UserID != mach.Client.UserID || (!receivedOTKsForSelf && !mach.otkCountIsForCrossSigningKey(otkCount)) {
@@ -338,21 +369,57 @@ func (mach *OlmMachine) HandleOTKCounts(ctx context.Context, otkCount *mautrix.O
 		mach.receivedOTKsForSelf.Store(true)
 	}
 
+	mach.forgetExpiredOldFallbackKey(ctx)
+
 	minCount := mach.account.Internal.MaxNumberOfOneTimeKeys() / 2
-	if otkCount.SignedCurve25519 < int(minCount) {
+	lowOTKs := otkCount.SignedCurve25519 < int(minCount)
+	needFallbackKey := unusedFallbackKeyTypes != nil && !slices.Contains(unusedFallbackKeyTypes, id.KeyAlgorithmSignedCurve25519)
+	if lowOTKs || needFallbackKey {
 		traceID := time.Now().Format("15:04:05.000000")
 		log := mach.Log.With().Str("trace_id", traceID).Logger()
 		ctx = log.WithContext(ctx)
 		log.Debug().
 			Int("keys_left", otkCount.SignedCurve25519).
-			Msg("Sync response said we have less than 50 signed curve25519 keys left, sharing new ones...")
-		err := mach.ShareKeys(ctx, otkCount.SignedCurve25519)
+			Bool("low_one_time_keys", lowOTKs).
+			Bool("need_fallback_key", needFallbackKey).
+			Msg("Sync response said we need new signed curve25519 keys, sharing new ones...")
+		err := mach.shareKeys(ctx, otkCount.SignedCurve25519, needFallbackKey, observedAt)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to share keys")
 		} else {
 			log.Debug().Msg("Successfully shared keys")
 		}
 	}
+}
+
+// forgetExpiredOldFallbackKey forgets the previous fallback key once it has
+// outlived oldFallbackKeyLifetime. It skips the check while keys are being
+// uploaded or repaired, and the next sync checks again.
+func (mach *OlmMachine) forgetExpiredOldFallbackKey(ctx context.Context) {
+	if !mach.otkUploadLock.TryLock() {
+		return
+	}
+	defer mach.otkUploadLock.Unlock()
+	since := mach.oldFallbackKeySince
+	if since.IsZero() || time.Since(since) < oldFallbackKeyLifetime {
+		return
+	}
+	// Until the replacement is published, the server may still hand out the previous key.
+	mach.olmLock.Lock()
+	defer mach.olmLock.Unlock()
+	pending, err := mach.account.Internal.FallbackKeyUnpublished()
+	if err != nil {
+		mach.machOrContextLog(ctx).Error().Err(err).Msg("Failed to check pending fallback key")
+		return
+	} else if len(pending) > 0 {
+		return
+	}
+	mach.account.Internal.ForgetOldFallbackKey()
+	if err = mach.saveAccount(ctx); err != nil {
+		return
+	}
+	mach.oldFallbackKeySince = time.Time{}
+	mach.machOrContextLog(ctx).Debug().Msg("Forgot previous fallback key")
 }
 
 // ProcessSyncResponse processes a single /sync response.
@@ -373,7 +440,7 @@ func (mach *OlmMachine) ProcessSyncResponse(ctx context.Context, resp *mautrix.R
 		mach.HandleToDeviceEvent(ctx, evt)
 	}
 
-	mach.HandleOTKCounts(ctx, &resp.DeviceOTKCount)
+	mach.HandleOTKCountsAndFallbackKeys(ctx, &resp.DeviceOTKCount, resp.FallbackKeys)
 	mach.MarkOlmHashSavePoint(ctx)
 	return true
 }
@@ -884,14 +951,21 @@ func (mach *OlmMachine) getKeysForOlmMessage(ctx context.Context) *mautrix.Devic
 // If currentOTKCount is less than half of the limit (100 / 2 = 50), enough one-time keys will be uploaded so exactly
 // half of the limit is filled.
 func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) error {
-	if mach.repairingOTKs.Load() {
+	return mach.shareKeys(ctx, currentOTKCount, false, time.Now())
+}
+
+// shareKeys uploads the device keys if they haven't been shared yet, enough
+// new one-time keys to have half of the maximum on the server, and the current
+// fallback key if it hasn't been published. With newFallbackKey, it first
+// generates a new fallback key unless one is still waiting to be published.
+func (mach *OlmMachine) shareKeys(ctx context.Context, currentOTKCount int, newFallbackKey bool, start time.Time) error {
+	if !newFallbackKey && mach.repairingOTKs.Load() {
 		return nil
 	}
 	log := mach.machOrContextLog(ctx)
-	start := time.Now()
 	mach.otkUploadLock.Lock()
 	defer mach.otkUploadLock.Unlock()
-	if mach.lastOTKUpload.Add(1*time.Minute).After(start) || (currentOTKCount < 0 && mach.account.Shared) {
+	if mach.lastOTKUpload.Add(time.Minute).After(start) || (currentOTKCount < 0 && mach.account.Shared) {
 		log.Debug().Msg("Checking OTK count from server due to suspiciously close share keys requests or negative OTK count")
 		resp, err := mach.Client.UploadKeys(ctx, &mautrix.ReqUploadKeys{})
 		if err != nil {
@@ -912,9 +986,46 @@ func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) erro
 					log.Err(err).Msg("Failed to repair one-time keys")
 				}
 			}()
-			return nil
+			if !newFallbackKey {
+				return nil
+			}
 		}
 	}
+	// Another handler may have published a replacement while this update waited.
+	if mach.lastFallbackUpload.After(start) {
+		newFallbackKey = false
+	}
+	req, err := mach.prepareKeyUpload(ctx, currentOTKCount, newFallbackKey)
+	if err != nil || req == nil {
+		return err
+	}
+	log.Debug().
+		Int("count", len(req.OneTimeKeys)).
+		Bool("fallback_key", len(req.FallbackKeys) > 0).
+		Msg("Uploading one-time keys")
+	_, err = mach.Client.UploadKeys(ctx, req)
+	if err != nil {
+		return err
+	}
+	mach.lastOTKUpload = time.Now()
+	if len(req.FallbackKeys) > 0 {
+		// The key this one replaced may still be in use by a device that
+		// claimed it just before: keep it for a while.
+		mach.lastFallbackUpload = mach.lastOTKUpload
+		mach.oldFallbackKeySince = mach.lastOTKUpload
+	}
+	mach.olmLock.Lock()
+	defer mach.olmLock.Unlock()
+	mach.account.Internal.MarkKeysAsPublished()
+	mach.account.Shared = true
+	return mach.saveAccount(ctx)
+}
+
+// Serialize account changes with inbound session creation, not the HTTP upload.
+func (mach *OlmMachine) prepareKeyUpload(ctx context.Context, currentOTKCount int, newFallbackKey bool) (*mautrix.ReqUploadKeys, error) {
+	mach.olmLock.Lock()
+	defer mach.olmLock.Unlock()
+	log := mach.machOrContextLog(ctx)
 	var deviceKeys *mautrix.DeviceKeys
 	if !mach.account.Shared {
 		deviceKeys = mach.account.getInitialKeys(mach.Client.UserID, mach.Client.DeviceID)
@@ -925,33 +1036,32 @@ func (mach *OlmMachine) ShareKeys(ctx context.Context, currentOTKCount int) erro
 			SigningKey:  deviceKeys.Keys.GetEd25519(mach.Client.DeviceID),
 		})
 		if err != nil {
-			return fmt.Errorf("failed to save initial keys: %w", err)
+			return nil, fmt.Errorf("failed to save initial keys: %w", err)
 		}
 		log.Debug().Msg("Going to upload initial account keys")
 	}
-	oneTimeKeys := mach.account.getOneTimeKeys(mach.Client.UserID, mach.Client.DeviceID, currentOTKCount)
-	if len(oneTimeKeys) == 0 && deviceKeys == nil {
-		log.Debug().Msg("No one-time keys nor device keys got when trying to share keys")
-		return nil
+	oneTimeKeys, err := mach.account.getOneTimeKeys(mach.Client.UserID, mach.Client.DeviceID, currentOTKCount)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare one-time keys: %w", err)
+	}
+	fallbackKeys, err := mach.account.getFallbackKey(mach.Client.UserID, mach.Client.DeviceID, newFallbackKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(oneTimeKeys) == 0 && deviceKeys == nil && len(fallbackKeys) == 0 {
+		log.Debug().Msg("No one-time keys, fallback key nor device keys got when trying to share keys")
+		return nil, nil
 	}
 	// Save the keys before sending the upload request in case there is a
 	// network failure.
 	if err := mach.saveAccount(ctx); err != nil {
-		return err
+		return nil, err
 	}
-	req := &mautrix.ReqUploadKeys{
-		DeviceKeys:  deviceKeys,
-		OneTimeKeys: oneTimeKeys,
-	}
-	log.Debug().Int("count", len(oneTimeKeys)).Msg("Uploading one-time keys")
-	_, err := mach.Client.UploadKeys(ctx, req)
-	if err != nil {
-		return err
-	}
-	mach.lastOTKUpload = time.Now()
-	mach.account.Internal.MarkKeysAsPublished()
-	mach.account.Shared = true
-	return mach.saveAccount(ctx)
+	return &mautrix.ReqUploadKeys{
+		DeviceKeys:   deviceKeys,
+		OneTimeKeys:  oneTimeKeys,
+		FallbackKeys: fallbackKeys,
+	}, nil
 }
 
 func (mach *OlmMachine) RepairOneTimeKeys(ctx context.Context) error {

@@ -153,20 +153,29 @@ func (as *AppService) handleTransaction(ctx context.Context, id string, txn *Tra
 	} else if txn.MSC3202DeviceLists != nil {
 		as.handleDeviceLists(ctx, txn.MSC3202DeviceLists)
 	}
-	if txn.DeviceOTKCount != nil {
-		as.handleOTKCounts(ctx, txn.DeviceOTKCount)
-	} else if txn.MSC3202DeviceOTKCount != nil {
-		as.handleOTKCounts(ctx, txn.MSC3202DeviceOTKCount)
+	otks := txn.DeviceOTKCount
+	if otks == nil {
+		otks = txn.MSC3202DeviceOTKCount
 	}
+	fallback := txn.FallbackKeys
+	if fallback == nil {
+		fallback = txn.MSC3202FallbackKeys
+	}
+	as.handleOTKCounts(ctx, otks, fallback)
 	as.txnIDC.MarkProcessed(id)
 	log.Debug().Msg("Finished dispatching events from transaction")
 }
 
-func (as *AppService) handleOTKCounts(ctx context.Context, otks OTKCountMap) {
+// Synapse computes both maps for the same devices, so the fallback key types
+// only need to be attached to the OTK counts.
+func (as *AppService) handleOTKCounts(ctx context.Context, otks OTKCountMap, fallback FallbackKeyMap) {
 	for userID, devices := range otks {
 		for deviceID, otkCounts := range devices {
 			otkCounts.UserID = userID
 			otkCounts.DeviceID = deviceID
+			if types := fallback[userID][deviceID]; types != nil {
+				otkCounts.UnusedFallbackKeyTypes = &types
+			}
 			select {
 			case as.OTKCounts <- &otkCounts:
 			default:

@@ -277,7 +277,10 @@ func (a *Account) OneTimeKeys() (map[string]id.Curve25519, error) {
 	var oneTimeKeys struct {
 		Curve25519 map[string]id.Curve25519 `json:"curve25519"`
 	}
-	return oneTimeKeys.Curve25519, json.Unmarshal(oneTimeKeysJSON, &oneTimeKeys)
+	if err := json.Unmarshal(oneTimeKeysJSON[:r], &oneTimeKeys); err != nil {
+		return nil, err
+	}
+	return oneTimeKeys.Curve25519, nil
 }
 
 // MarkKeysAsPublished marks the current set of one time keys as being
@@ -312,6 +315,52 @@ func (a *Account) GenOneTimeKeys(num uint) error {
 		return a.lastError()
 	}
 	return nil
+}
+
+// GenFallbackKey generates a new fallback key. The current fallback key, if
+// any, becomes the previous one until ForgetOldFallbackKey is called.
+func (a *Account) GenFallbackKey() error {
+	random := make([]byte, uint(C.olm_account_generate_fallback_key_random_length((*C.OlmAccount)(a.int)))+1)
+	_, err := rand.Read(random)
+	if err != nil {
+		return olm.ErrNotEnoughGoRandom
+	}
+	r := C.olm_account_generate_fallback_key(
+		(*C.OlmAccount)(a.int),
+		unsafe.Pointer(unsafe.SliceData(random)),
+		C.size_t(len(random)),
+	)
+	runtime.KeepAlive(random)
+	if r == errorVal() {
+		return a.lastError()
+	}
+	return nil
+}
+
+// FallbackKeyUnpublished returns the public part of the current fallback key
+// if it hasn't been published yet.
+func (a *Account) FallbackKeyUnpublished() (map[string]id.Curve25519, error) {
+	fallbackKeyJSON := make([]byte, uint(C.olm_account_unpublished_fallback_key_length((*C.OlmAccount)(a.int))))
+	r := C.olm_account_unpublished_fallback_key(
+		(*C.OlmAccount)(a.int),
+		unsafe.Pointer(unsafe.SliceData(fallbackKeyJSON)),
+		C.size_t(len(fallbackKeyJSON)),
+	)
+	if r == errorVal() {
+		return nil, a.lastError()
+	}
+	var fallbackKey struct {
+		Curve25519 map[string]id.Curve25519 `json:"curve25519"`
+	}
+	if err := json.Unmarshal(fallbackKeyJSON[:r], &fallbackKey); err != nil {
+		return nil, err
+	}
+	return fallbackKey.Curve25519, nil
+}
+
+// ForgetOldFallbackKey forgets the previous fallback key.
+func (a *Account) ForgetOldFallbackKey() {
+	C.olm_account_forget_old_fallback_key((*C.OlmAccount)(a.int))
 }
 
 // NewOutboundSession creates a new out-bound session for sending messages to a
