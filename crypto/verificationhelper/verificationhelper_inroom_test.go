@@ -1,0 +1,121 @@
+// Copyright (c) 2026 Moraxyc Xu
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+package verificationhelper_test
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/rs/zerolog/log" // zerolog-allow-global-log
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"maunium.net/go/mautrix"
+	"maunium.net/go/mautrix/crypto"
+	"maunium.net/go/mautrix/crypto/verificationhelper"
+	"maunium.net/go/mautrix/event"
+	"maunium.net/go/mautrix/id"
+	"maunium.net/go/mautrix/mockserver"
+)
+
+const inRoomRoomID = id.RoomID("!dm:example.org")
+
+type inRoomPeer struct {
+	client    *mautrix.Client
+	mach      *crypto.OlmMachine
+	callbacks *allVerificationCallbacks
+	helper    *verificationhelper.VerificationHelper
+}
+
+type inRoomTest struct {
+	ts         *mockserver.MockServer
+	alice, bob *inRoomPeer
+	delivered  int
+}
+
+func newInRoomTest(t *testing.T, ctx context.Context, encrypted bool) *inRoomTest {
+	t.Helper()
+	ts, aliceClient, bobClient, _, _, aliceMach, bobMach := initServerAndLoginAliceBob(t, ctx)
+	rt := &inRoomTest{
+		ts:    ts,
+		alice: &inRoomPeer{client: aliceClient, mach: aliceMach},
+		bob:   &inRoomPeer{client: bobClient, mach: bobMach},
+	}
+	for _, peer := range rt.peers() {
+		peer.callbacks = newAllVerificationCallbacks()
+		peer.helper = verificationhelper.NewVerificationHelper(peer.client, peer.mach, nil, peer.callbacks, true, true, true)
+		require.NoError(t, peer.helper.Init(ctx))
+		for _, userID := range []id.UserID{aliceUserID, bobUserID} {
+			require.NoError(t, peer.client.StateStore.SetMembership(ctx, inRoomRoomID, userID, event.MembershipJoin))
+		}
+		if encrypted {
+			require.NoError(t, peer.client.StateStore.SetEncryptionEvent(ctx, inRoomRoomID, &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1}))
+		}
+		_, _, err := peer.mach.GenerateAndUploadCrossSigningKeys(ctx, nil, "")
+		require.NoError(t, err)
+		require.NoError(t, peer.mach.SignOwnMasterKey(ctx))
+	}
+	_, err := aliceMach.FetchKeys(ctx, []id.UserID{bobUserID}, true)
+	require.NoError(t, err)
+	_, err = bobMach.FetchKeys(ctx, []id.UserID{aliceUserID}, true)
+	require.NoError(t, err)
+	return rt
+}
+
+func (rt *inRoomTest) peers() []*inRoomPeer {
+	return []*inRoomPeer{rt.alice, rt.bob}
+}
+
+// deliver syncs new room events to both users, including the sender, until
+// neither of them responds with more events.
+func (rt *inRoomTest) deliver(t *testing.T, ctx context.Context) {
+	t.Helper()
+	for ; rt.delivered < len(rt.ts.RoomEvents); rt.delivered++ {
+		sent := rt.ts.RoomEvents[rt.delivered]
+		for _, peer := range rt.peers() {
+			inbox := rt.ts.DeviceInbox[peer.client.UserID][peer.client.DeviceID]
+			for i := range inbox {
+				peer.mach.HandleToDeviceEvent(ctx, &inbox[i])
+			}
+			if len(inbox) > 0 {
+				rt.ts.DeviceInbox[peer.client.UserID][peer.client.DeviceID] = nil
+			}
+			evt := *sent
+			evt.Content = event.Content{VeryRaw: sent.Content.VeryRaw}
+			require.NoError(t, evt.Content.ParseRaw(evt.Type))
+			received := &evt
+			if evt.Type == event.EventEncrypted {
+				var err error
+				received, err = peer.client.Crypto.Decrypt(ctx, &evt)
+				require.NoError(t, err)
+			}
+			peer.client.Syncer.(mautrix.DispatchableSyncer).Dispatch(ctx, received)
+		}
+	}
+}
+
+func forEachRoomEncryption(t *testing.T, fn func(t *testing.T, encrypted bool)) {
+	for _, encrypted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("encrypted=%t", encrypted), func(t *testing.T) { fn(t, encrypted) })
+	}
+}
+
+func TestInRoomVerification_Request(t *testing.T) {
+	forEachRoomEncryption(t, func(t *testing.T, encrypted bool) {
+		ctx := log.Logger.WithContext(context.TODO())
+		rt := newInRoomTest(t, ctx, encrypted)
+
+		txnID, err := rt.alice.helper.StartInRoomVerification(ctx, inRoomRoomID, bobUserID)
+		require.NoError(t, err)
+		rt.deliver(t, ctx)
+
+		assert.Equal(t, encrypted, rt.ts.RoomEvents[0].Type == event.EventEncrypted)
+		assert.Equal(t, []id.VerificationTransactionID{txnID}, rt.bob.callbacks.GetRequestedVerifications()[aliceUserID])
+		assert.Empty(t, rt.alice.callbacks.GetRequestedVerifications())
+	})
+}

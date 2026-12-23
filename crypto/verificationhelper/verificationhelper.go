@@ -367,11 +367,8 @@ func (vh *VerificationHelper) StartInRoomVerification(ctx context.Context, roomI
 		Methods:    vh.supportedMethods,
 		To:         to,
 	}
-	encryptedContent, err := vh.client.Crypto.Encrypt(ctx, roomID, event.EventMessage, &content)
-	if err != nil {
-		return "", fmt.Errorf("failed to encrypt verification request: %w", err)
-	}
-	resp, err := vh.client.SendMessageEvent(ctx, roomID, event.EventMessage, encryptedContent)
+	// SendMessageEvent encrypts the content if the room is encrypted.
+	resp, err := vh.client.SendMessageEvent(ctx, roomID, event.EventMessage, &content)
 	if err != nil {
 		return "", fmt.Errorf("failed to send verification request: %w", err)
 	}

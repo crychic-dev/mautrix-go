@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	globallog "github.com/rs/zerolog/log" // zerolog-allow-global-log
 	"github.com/stretchr/testify/require"
@@ -47,6 +48,7 @@ type MockServer struct {
 
 	AccessTokenToUserID map[string]userAndDeviceID
 	DeviceInbox         map[id.UserID]map[id.DeviceID][]event.Event
+	RoomEvents          []*event.Event
 	AccountData         map[id.UserID]map[event.Type]jsontext.Value
 	DeviceKeys          map[id.UserID]map[id.DeviceID]mautrix.DeviceKeys
 	OneTimeKeys         map[id.UserID]map[id.DeviceID]map[id.KeyID]mautrix.OneTimeKey
@@ -79,6 +81,7 @@ func Create(t testing.TB) *MockServer {
 	router.HandleFunc("POST /_matrix/client/v3/keys/query", server.postKeysQuery)
 	router.HandleFunc("POST /_matrix/client/v3/keys/claim", server.postKeysClaim)
 	router.HandleFunc("PUT /_matrix/client/v3/sendToDevice/{type}/{txn}", server.putSendToDevice)
+	router.HandleFunc("PUT /_matrix/client/v3/rooms/{roomID}/send/{type}/{txn}", server.putRoomSend)
 	router.HandleFunc("PUT /_matrix/client/v3/user/{userID}/account_data/{type}", server.putAccountData)
 	router.HandleFunc("POST /_matrix/client/v3/keys/device_signing/upload", server.postDeviceSigningUpload)
 	router.HandleFunc("POST /_matrix/client/v3/keys/signatures/upload", server.emptyResp)
@@ -145,6 +148,21 @@ func (ms *MockServer) putSendToDevice(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ms.emptyResp(w, r)
+}
+
+func (ms *MockServer) putRoomSend(w http.ResponseWriter, r *http.Request) {
+	var content event.Content
+	mustDecode(r, &content)
+	evt := &event.Event{
+		ID:        id.EventID("$" + random.String(16)),
+		RoomID:    id.RoomID(r.PathValue("roomID")),
+		Sender:    ms.getUserID(r).UserID,
+		Timestamp: time.Now().UnixMilli(),
+		Type:      event.Type{Type: r.PathValue("type"), Class: event.MessageEventType},
+		Content:   content,
+	}
+	ms.RoomEvents = append(ms.RoomEvents, evt)
+	exhttp.WriteJSONResponse(w, http.StatusOK, &mautrix.RespSendEvent{EventID: evt.ID})
 }
 
 func (ms *MockServer) putAccountData(w http.ResponseWriter, r *http.Request) {
