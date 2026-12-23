@@ -758,6 +758,8 @@ func (mach *OlmMachine) createGroupSession(
 	return nil
 }
 
+var ErrConflictingGroupSession = errors.New("new session has different key than existing session, refusing to overwrite")
+
 func (mach *OlmMachine) StoreGroupSession(ctx context.Context, igs *InboundGroupSession) error {
 	err := mach.megolmDecryptLock(ctx, igs.ID(), true, func(ctx context.Context) error {
 		return mach.storeGroupSessionInner(ctx, igs)
@@ -779,7 +781,7 @@ func (mach *OlmMachine) storeGroupSessionInner(ctx context.Context, igs *Inbound
 		existingMoreTrusted := (existing.Internal.IsVerified() || existing.KeySource.Int() > igs.KeySource.Int()) &&
 			!igs.Internal.IsVerified()
 		if existingMoreTrusted && !sameKey {
-			return fmt.Errorf("new session has different key than existing session, refusing to overwrite")
+			return ErrConflictingGroupSession
 		}
 		if existing.Internal.FirstKnownIndex() <= igs.Internal.FirstKnownIndex() && (existingMoreTrusted || sameKey) {
 			if existing.KeySource == id.KeySourceDirect || igs.KeySource != id.KeySourceDirect {

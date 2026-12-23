@@ -255,7 +255,10 @@ func (mach *OlmMachine) ImportRoomKeyBundleFrom(ctx context.Context, sender id.U
 			zerolog.Ctx(ctx).Err(err).Stringer("session_id", sess.SessionID).Msg("Invalid key in bundle")
 			continue
 		}
-		if err = mach.StoreGroupSession(ctx, igs); err != nil {
+		err = mach.StoreGroupSession(ctx, igs)
+		if errors.Is(err, ErrConflictingGroupSession) {
+			zerolog.Ctx(ctx).Warn().Err(err).Stringer("session_id", sess.SessionID).Msg("Skipping conflicting key in bundle")
+		} else if err != nil {
 			return err
 		}
 	}

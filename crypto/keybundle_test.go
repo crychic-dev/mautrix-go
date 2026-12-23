@@ -2,6 +2,8 @@ package crypto
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"github.com/stretchr/testify/require"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/crypto/olm"
@@ -38,6 +40,56 @@ func TestBundleSharing(t *testing.T) {
 	require.ErrorIs(t, check(), errNotOwnerSigned)
 	require.NoError(t, m.CryptoStore.PutSignature(ctx, d.UserID, "self", d.UserID, "master", "sig"))
 	require.NoError(t, check())
+}
+
+type failingPutStore struct {
+	Store
+	err error
+}
+
+func (s failingPutStore) PutGroupSession(context.Context, *InboundGroupSession) error {
+	return s.err
+}
+
+func TestImportBundleSkipsConflictingSession(t *testing.T) {
+	m := newMachine(t, "@bob:test")
+	ctx := t.Context()
+	const room id.RoomID = "!a:test"
+	b := &RoomKeyBundle{}
+	for range 2 {
+		out, err := olm.NewOutboundGroupSession()
+		require.NoError(t, err)
+		in, err := NewInboundGroupSession("original", "ed", room, out.Key(), 0, 0, nil, false)
+		require.NoError(t, err)
+		s, err := in.export()
+		require.NoError(t, err)
+		b.RoomKeys = append(b.RoomKeys, s)
+		if len(b.RoomKeys) > 1 {
+			continue
+		}
+		in.KeySource = id.KeySourceDirect
+		require.NoError(t, m.CryptoStore.PutGroupSession(ctx, in))
+		// Change the ratchet but keep the signing key, so that the session ID stays the same.
+		raw, err := base64.RawStdEncoding.DecodeString(s.SessionKey)
+		require.NoError(t, err)
+		raw[10] ^= 1
+		s.SessionKey = base64.RawStdEncoding.EncodeToString(raw)
+	}
+
+	store := m.CryptoStore
+	errStorage := errors.New("storage failure")
+	m.CryptoStore = failingPutStore{Store: store, err: errStorage}
+	require.ErrorIs(t, m.ImportRoomKeyBundleFrom(ctx, "@alice:test", "curve", room, b), errStorage)
+	m.CryptoStore = store
+
+	require.NoError(t, m.ImportRoomKeyBundleFrom(ctx, "@alice:test", "curve", room, b))
+	existing, err := store.GetGroupSession(ctx, room, b.RoomKeys[0].SessionID)
+	require.NoError(t, err)
+	require.Equal(t, id.KeySourceDirect, existing.KeySource)
+	imported, err := store.GetGroupSession(ctx, room, b.RoomKeys[1].SessionID)
+	require.NoError(t, err)
+	require.NotNil(t, imported)
+	require.Equal(t, id.KeySourceBundle, imported.KeySource)
 }
 
 func TestDelayedRoomKeyBundle(t *testing.T) {
