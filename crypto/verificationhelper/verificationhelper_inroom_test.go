@@ -119,3 +119,36 @@ func TestInRoomVerification_Request(t *testing.T) {
 		assert.Empty(t, rt.alice.callbacks.GetRequestedVerifications())
 	})
 }
+
+// startInRoom sends a request from alice to bob and has bob accept it.
+func (rt *inRoomTest) startInRoom(t *testing.T, ctx context.Context) id.VerificationTransactionID {
+	t.Helper()
+	txnID, err := rt.alice.helper.StartInRoomVerification(ctx, inRoomRoomID, bobUserID)
+	require.NoError(t, err)
+	rt.deliver(t, ctx)
+	require.NoError(t, rt.bob.helper.AcceptVerification(ctx, txnID))
+	rt.deliver(t, ctx)
+	return txnID
+}
+
+func TestInRoomVerification_Ready(t *testing.T) {
+	forEachRoomEncryption(t, func(t *testing.T, encrypted bool) {
+		ctx := log.Logger.WithContext(context.TODO())
+		rt := newInRoomTest(t, ctx, encrypted)
+		txnID := rt.startInRoom(t, ctx)
+		assert.Equal(t, []id.VerificationTransactionID{txnID}, rt.alice.callbacks.GetVerificationsReadyTransactions())
+	})
+}
+
+func TestInRoomVerification_Cancel(t *testing.T) {
+	forEachRoomEncryption(t, func(t *testing.T, encrypted bool) {
+		ctx := log.Logger.WithContext(context.TODO())
+		rt := newInRoomTest(t, ctx, encrypted)
+		txnID := rt.startInRoom(t, ctx)
+		require.NoError(t, rt.bob.helper.CancelVerification(ctx, txnID, event.VerificationCancelCodeUser, "Changed my mind"))
+		rt.deliver(t, ctx)
+		cancellation := rt.alice.callbacks.GetVerificationCancellation(txnID)
+		require.NotNil(t, cancellation)
+		assert.Equal(t, event.VerificationCancelCodeUser, cancellation.Code)
+	})
+}

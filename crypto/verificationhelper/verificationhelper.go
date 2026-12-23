@@ -176,7 +176,12 @@ func (vh *VerificationHelper) Init(ctx context.Context) error {
 
 			var transactionID id.VerificationTransactionID
 			if evt.ID != "" {
-				transactionID = id.VerificationTransactionID(evt.ID)
+				relatable, ok := evt.Content.Parsed.(event.Relatable)
+				if !ok || relatable.OptionalGetRelatesTo().GetReferenceID() == "" {
+					log.Warn().Msg("Ignoring in-room verification event without a reference to the request")
+					return
+				}
+				transactionID = id.VerificationTransactionID(relatable.OptionalGetRelatesTo().GetReferenceID())
 			} else {
 				if txnID, ok := evt.Content.Parsed.(event.VerificationTransactionable); !ok {
 					log.Warn().Msg("Ignoring verification event without a transaction ID")
