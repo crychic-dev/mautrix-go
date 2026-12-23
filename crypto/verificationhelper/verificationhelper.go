@@ -380,6 +380,7 @@ func (vh *VerificationHelper) StartInRoomVerification(ctx context.Context, roomI
 
 	txnID := id.VerificationTransactionID(resp.EventID)
 	log.Info().Stringer("transaction_id", txnID).Msg("Got a transaction ID for the verification request")
+	vh.expireTransactionAt(txnID, time.Now().Add(time.Minute*10))
 
 	vh.activeTransactionsLock.Lock()
 	defer vh.activeTransactionsLock.Unlock()

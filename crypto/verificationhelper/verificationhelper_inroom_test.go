@@ -9,7 +9,12 @@ package verificationhelper_test
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/rs/zerolog/log" // zerolog-allow-global-log
 	"github.com/stretchr/testify/assert"
@@ -17,6 +22,7 @@ import (
 
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/crypto"
+	"maunium.net/go/mautrix/crypto/cryptohelper"
 	"maunium.net/go/mautrix/crypto/verificationhelper"
 	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
@@ -223,5 +229,50 @@ func TestInRoomVerification_QR(t *testing.T) {
 				rt.assertDoneAndTrusted(t, ctx, txnID)
 			})
 		}
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+type cancelCallbacks struct {
+	*allVerificationCallbacks
+	cancelled chan event.VerificationCancelCode
+}
+
+func (c *cancelCallbacks) VerificationCancelled(_ context.Context, _ id.VerificationTransactionID, code event.VerificationCancelCode, _ string) {
+	c.cancelled <- code
+}
+
+func TestInRoomVerification_Timeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := log.Logger.WithContext(t.Context())
+		client, err := mautrix.NewClient("https://example.org", aliceUserID, "token")
+		require.NoError(t, err)
+		client.DeviceID = sendingDeviceID
+		client.StateStore = mautrix.NewMemoryStateStore()
+		// A real server would do network IO, which stops synctest's clock.
+		client.Client = &http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader("{\"event_id\":\"$request\"}")),
+				Request:    req,
+			}, nil
+		})}
+		cryptoStore := crypto.NewMemoryStore(nil)
+		cryptoHelper, err := cryptohelper.NewCryptoHelper(client, []byte("test"), cryptoStore)
+		require.NoError(t, err)
+		client.Crypto = cryptoHelper
+		callbacks := &cancelCallbacks{newAllVerificationCallbacks(), make(chan event.VerificationCancelCode, 1)}
+		helper := verificationhelper.NewVerificationHelper(client, nil, nil, callbacks, true, true, true)
+		require.NoError(t, helper.Init(ctx))
+
+		start := time.Now()
+		_, err = helper.StartInRoomVerification(ctx, inRoomRoomID, bobUserID)
+		require.NoError(t, err)
+		assert.Equal(t, event.VerificationCancelCodeTimeout, <-callbacks.cancelled)
+		assert.Equal(t, 10*time.Minute, time.Since(start))
 	})
 }
