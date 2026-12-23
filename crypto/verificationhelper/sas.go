@@ -288,8 +288,6 @@ func (vh *VerificationHelper) onVerificationAccept(ctx context.Context, txn Veri
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Received SAS verification accept event")
 
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 	if txn.VerificationState != VerificationStateSASStarted || !txn.StartedByUs || txn.StartEventContent == nil {
 		vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUnexpectedMessage,
 			"received accept event for a transaction that is not in the started state")
@@ -336,8 +334,6 @@ func (vh *VerificationHelper) onVerificationKey(ctx context.Context, txn Verific
 		Logger()
 	ctx = log.WithContext(ctx)
 	keyEvt := evt.Content.AsVerificationKey()
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 
 	if txn.VerificationState != VerificationStateSASAccepted || txn.EphemeralKey == nil || txn.StartEventContent == nil {
 		vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUnexpectedMessage,
@@ -683,8 +679,6 @@ func (vh *VerificationHelper) onVerificationMAC(ctx context.Context, txn Verific
 		Logger()
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Received SAS verification MAC event")
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 	macEvt := evt.Content.AsVerificationMAC()
 
 	if txn.VerificationState != VerificationStateSASKeysExchanged || txn.ReceivedTheirMAC {

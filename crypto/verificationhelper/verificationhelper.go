@@ -193,17 +193,16 @@ func (vh *VerificationHelper) Init(ctx context.Context) error {
 			log = log.With().Stringer("transaction_id", transactionID).Logger()
 
 			vh.activeTransactionsLock.Lock()
+			defer vh.activeTransactionsLock.Unlock()
 			txn, err := vh.store.GetVerificationTransaction(ctx, transactionID)
 			if err != nil && errors.Is(err, ErrUnknownVerificationTransaction) {
 				log.Err(err).Msg("failed to get verification transaction")
-				vh.activeTransactionsLock.Unlock()
 				return
 			} else if errors.Is(err, ErrUnknownVerificationTransaction) {
 				// If it's a cancellation event for an unknown transaction, we
 				// can just ignore it.
 				if evt.Type == event.ToDeviceVerificationCancel || evt.Type == event.InRoomVerificationCancel {
 					log.Info().Msg("Ignoring verification cancellation event for an unknown transaction")
-					vh.activeTransactionsLock.Unlock()
 					return
 				}
 
@@ -227,14 +226,10 @@ func (vh *VerificationHelper) Init(ctx context.Context) error {
 
 				// Send a cancellation event.
 				vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUnknownTransaction, "The transaction ID was not recognized.")
-				vh.activeTransactionsLock.Unlock()
 				return
 			} else if err != nil {
 				log.Err(err).Msg("failed to get verification transaction")
-				vh.activeTransactionsLock.Unlock()
 				return
-			} else {
-				vh.activeTransactionsLock.Unlock()
 			}
 
 			if evt.Sender != txn.TheirUserID {
@@ -733,9 +728,6 @@ func (vh *VerificationHelper) onVerificationReady(ctx context.Context, txn Verif
 		Logger()
 	ctx = log.WithContext(ctx)
 
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
-
 	if txn.VerificationState != VerificationStateRequested {
 		vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUnexpectedMessage, "verification ready event received for a transaction that is not in the requested state")
 		return
@@ -822,9 +814,6 @@ func (vh *VerificationHelper) onVerificationStart(ctx context.Context, txn Verif
 		Logger()
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Received verification start event")
-
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 
 	if startEvt.FromDevice != txn.TheirDeviceID {
 		vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUnexpectedMessage, "start event from_device doesn't match the device that accepted the request")
@@ -925,8 +914,6 @@ func (vh *VerificationHelper) onVerificationDone(ctx context.Context, txn Verifi
 		Logger()
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Verification done")
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 
 	if !slices.Contains([]VerificationState{
 		VerificationStateTheirQRScanned, VerificationStateOurQRScanned, VerificationStateSASMACExchanged,
@@ -959,8 +946,6 @@ func (vh *VerificationHelper) onVerificationCancel(ctx context.Context, txn Veri
 		Logger()
 	ctx = log.WithContext(ctx)
 	log.Info().Msg("Verification was cancelled")
-	vh.activeTransactionsLock.Lock()
-	defer vh.activeTransactionsLock.Unlock()
 
 	// Element (and at least the old desktop client) send cancellation events
 	// when the user rejects the verification request. This is really dumb,
