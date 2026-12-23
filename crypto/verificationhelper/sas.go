@@ -116,7 +116,6 @@ func (vh *VerificationHelper) ConfirmSAS(ctx context.Context, txnID id.Verificat
 	keys := map[id.KeyID]jsonbytes.UnpaddedBytes{}
 
 	log.Info().Msg("Signing keys")
-	var masterKey string
 
 	// My device key
 	myDevice := vh.mach.OwnIdentity()
@@ -131,7 +130,7 @@ func (vh *VerificationHelper) ConfirmSAS(ctx context.Context, txnID id.Verificat
 	if err != nil {
 		return fmt.Errorf("failed to get own cross-signing public keys: %w", err)
 	} else if crossSigningKeys != nil {
-		masterKey = crossSigningKeys.MasterKey.String()
+		masterKey := crossSigningKeys.MasterKey.String()
 		crossSigningKeyID := id.NewKeyID(id.KeyAlgorithmEd25519, masterKey)
 		keys[crossSigningKeyID], err = vh.verificationMACHKDF(txn, vh.client.UserID, vh.client.DeviceID, txn.TheirUserID, txn.TheirDeviceID, crossSigningKeyID.String(), masterKey)
 		if err != nil {
@@ -163,7 +162,7 @@ func (vh *VerificationHelper) ConfirmSAS(ctx context.Context, txnID id.Verificat
 	if txn.ReceivedTheirMAC {
 		txn.VerificationState = VerificationStateSASMACExchanged
 
-		if err := vh.trustKeysAfterMACCheck(ctx, txn, masterKey); err != nil {
+		if err := vh.trustKeysAfterMACCheck(ctx, txn); err != nil {
 			return fmt.Errorf("failed to trust keys: %w", err)
 		}
 
@@ -784,10 +783,11 @@ func (vh *VerificationHelper) onVerificationMAC(ctx context.Context, txn Verific
 	log.Info().Msg("All MACs verified")
 
 	txn.ReceivedTheirMAC = true
+	txn.TheirMasterKey = masterKey
 	if txn.SentOurMAC {
 		txn.VerificationState = VerificationStateSASMACExchanged
 
-		if err := vh.trustKeysAfterMACCheck(ctx, txn, masterKey); err != nil {
+		if err := vh.trustKeysAfterMACCheck(ctx, txn); err != nil {
 			vh.cancelVerificationTxn(ctx, txn, event.VerificationCancelCodeUser, "failed to trust keys: %w", err)
 			return
 		}
@@ -805,7 +805,7 @@ func (vh *VerificationHelper) onVerificationMAC(ctx context.Context, txn Verific
 	}
 }
 
-func (vh *VerificationHelper) trustKeysAfterMACCheck(ctx context.Context, txn VerificationTransaction, masterKey string) error {
+func (vh *VerificationHelper) trustKeysAfterMACCheck(ctx context.Context, txn VerificationTransaction) error {
 	theirDevice, err := vh.mach.GetOrFetchDevice(ctx, txn.TheirUserID, txn.TheirDeviceID)
 	if err != nil {
 		return fmt.Errorf("failed to fetch their device: %w", err)
@@ -834,7 +834,7 @@ func (vh *VerificationHelper) trustKeysAfterMACCheck(ctx context.Context, txn Ve
 				return fmt.Errorf("failed to sign our own master key: %w", err)
 			}
 		}
-	} else if masterKey != "" {
+	} else if txn.TheirMasterKey != "" {
 		// Cross-signing situation.
 		//
 		// The master key was included in the list of keys to verify, so verify
@@ -843,7 +843,7 @@ func (vh *VerificationHelper) trustKeysAfterMACCheck(ctx context.Context, txn Ve
 		theirSigningKeys, err := vh.mach.GetCrossSigningPublicKeys(ctx, txn.TheirUserID)
 		if err != nil {
 			return fmt.Errorf("couldn't get %s's cross-signing keys: %w", txn.TheirUserID, err)
-		} else if theirSigningKeys == nil || theirSigningKeys.MasterKey.String() != masterKey {
+		} else if theirSigningKeys == nil || theirSigningKeys.MasterKey.String() != txn.TheirMasterKey {
 			return fmt.Errorf("master keys do not match")
 		}
 

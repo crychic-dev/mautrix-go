@@ -152,3 +152,76 @@ func TestInRoomVerification_Cancel(t *testing.T) {
 		assert.Equal(t, event.VerificationCancelCodeUser, cancellation.Code)
 	})
 }
+
+func (rt *inRoomTest) assertDoneAndTrusted(t *testing.T, ctx context.Context, txnID id.VerificationTransactionID) {
+	t.Helper()
+	assert.True(t, rt.alice.callbacks.IsVerificationDone(txnID))
+	assert.True(t, rt.bob.callbacks.IsVerificationDone(txnID))
+	trusted, err := rt.alice.mach.IsUserTrusted(ctx, bobUserID)
+	require.NoError(t, err)
+	assert.True(t, trusted, "alice should trust bob")
+	trusted, err = rt.bob.mach.IsUserTrusted(ctx, aliceUserID)
+	require.NoError(t, err)
+	assert.True(t, trusted, "bob should trust alice")
+}
+
+func TestInRoomVerification_SAS(t *testing.T) {
+	forEachRoomEncryption(t, func(t *testing.T, encrypted bool) {
+		for _, aliceStarts := range []bool{true, false} {
+			for _, aliceConfirmsFirst := range []bool{true, false} {
+				t.Run(fmt.Sprintf("aliceStarts=%t aliceConfirmsFirst=%t", aliceStarts, aliceConfirmsFirst), func(t *testing.T) {
+					ctx := log.Logger.WithContext(context.TODO())
+					rt := newInRoomTest(t, ctx, encrypted)
+					txnID := rt.startInRoom(t, ctx)
+
+					starter := rt.bob
+					if aliceStarts {
+						starter = rt.alice
+					}
+					require.NoError(t, starter.helper.StartSAS(ctx, txnID))
+					rt.deliver(t, ctx)
+
+					aliceEmojis, _ := rt.alice.callbacks.GetEmojisAndDescriptionsShown(txnID)
+					bobEmojis, _ := rt.bob.callbacks.GetEmojisAndDescriptionsShown(txnID)
+					require.Len(t, aliceEmojis, 7)
+					require.Equal(t, aliceEmojis, bobEmojis)
+
+					first, second := rt.bob, rt.alice
+					if aliceConfirmsFirst {
+						first, second = rt.alice, rt.bob
+					}
+					require.NoError(t, first.helper.ConfirmSAS(ctx, txnID))
+					rt.deliver(t, ctx)
+					require.NoError(t, second.helper.ConfirmSAS(ctx, txnID))
+					rt.deliver(t, ctx)
+					rt.assertDoneAndTrusted(t, ctx, txnID)
+				})
+			}
+		}
+	})
+}
+
+func TestInRoomVerification_QR(t *testing.T) {
+	forEachRoomEncryption(t, func(t *testing.T, encrypted bool) {
+		for _, aliceScans := range []bool{true, false} {
+			t.Run(fmt.Sprintf("aliceScans=%t", aliceScans), func(t *testing.T) {
+				ctx := log.Logger.WithContext(context.TODO())
+				rt := newInRoomTest(t, ctx, encrypted)
+				txnID := rt.startInRoom(t, ctx)
+
+				shower, scanner := rt.alice, rt.bob
+				if aliceScans {
+					shower, scanner = rt.bob, rt.alice
+				}
+				qrCode := shower.callbacks.GetQRCodeShown(txnID)
+				require.NotNil(t, qrCode)
+				require.NoError(t, scanner.helper.HandleScannedQRData(ctx, qrCode.Bytes()))
+				rt.deliver(t, ctx)
+				require.True(t, shower.callbacks.WasOurQRCodeScanned(txnID))
+				require.NoError(t, shower.helper.ConfirmQRCodeScanned(ctx, txnID))
+				rt.deliver(t, ctx)
+				rt.assertDoneAndTrusted(t, ctx, txnID)
+			})
+		}
+	})
+}
