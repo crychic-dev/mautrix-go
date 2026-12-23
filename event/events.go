@@ -8,6 +8,7 @@ package event
 
 import (
 	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"time"
 
 	"go.mau.fi/util/jsontime"
@@ -27,7 +28,8 @@ type Event struct {
 	Redacts   id.EventID `json:"redacts,omitempty"`         // The event ID that was redacted if a m.room.redaction event
 	Unsigned  Unsigned   `json:"unsigned,omitzero"`         // Unsigned content set by own homeserver.
 
-	Sticky *Sticky `json:"msc4354_sticky,omitzero"`
+	Sticky         *Sticky `json:"sticky,omitzero"`
+	UnstableSticky *Sticky `json:"msc4354_sticky,omitzero"`
 
 	Mautrix MautrixInfo `json:"-"`
 
@@ -41,6 +43,22 @@ type Sticky struct {
 	Duration jsontime.Milliseconds `json:"duration_ms"`
 }
 
+// UnmarshalJSONFrom ignores malformed values, as the sender controls the object
+// and an error would fail the entire response that contains the event.
+func (sticky *Sticky) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	raw, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	type plainSticky Sticky
+	var parsed plainSticky
+	if json.Unmarshal(raw, &parsed) != nil {
+		parsed = plainSticky{}
+	}
+	*sticky = Sticky(parsed)
+	return nil
+}
+
 const MaxStickyDuration = 1 * time.Hour
 
 func (sticky *Sticky) GetDuration() time.Duration {
@@ -50,11 +68,22 @@ func (sticky *Sticky) GetDuration() time.Duration {
 	return 0
 }
 
+// GetStickyDuration returns the sticky duration of the event, preferring the stable field.
+func (evt *Event) GetStickyDuration() time.Duration {
+	if evt == nil {
+		return 0
+	} else if evt.Sticky != nil {
+		return evt.Sticky.GetDuration()
+	}
+	return evt.UnstableSticky.GetDuration()
+}
+
 func (evt *Event) GetStickyUntil() time.Time {
-	if evt == nil || evt.Sticky.GetDuration() == 0 {
+	duration := evt.GetStickyDuration()
+	if duration == 0 {
 		return time.Time{}
 	}
-	return time.UnixMilli(evt.Timestamp).Add(evt.Sticky.GetDuration())
+	return time.UnixMilli(evt.Timestamp).Add(duration)
 }
 
 type MautrixInfo struct {
@@ -94,7 +123,8 @@ type Unsigned struct {
 	RedactedBecause *Event     `json:"redacted_because,omitzero"`
 	InviteRoomState []*Event   `json:"invite_room_state,omitempty"`
 
-	StickyDurationTTL jsontime.Milliseconds `json:"msc4354_sticky_duration_ttl_ms,omitzero"`
+	StickyDurationRemaining   jsontime.Milliseconds `json:"sticky_duration_remaining_ms,omitzero"`
+	UnstableStickyDurationTTL jsontime.Milliseconds `json:"msc4354_sticky_duration_ttl_ms,omitzero"`
 
 	BeeperHSOrder       int64               `json:"com.beeper.hs.order,omitzero"`
 	BeeperHSSuborder    int16               `json:"com.beeper.hs.suborder,omitzero"`
@@ -113,5 +143,5 @@ func (us *Unsigned) IsEmpty() bool {
 	return us.PrevContent == nil && us.PrevSender == "" && us.ReplacesState == "" && us.Age == 0 && us.Membership == "" &&
 		us.TransactionID == "" && us.RedactedBecause == nil && us.InviteRoomState == nil && us.Relations == nil &&
 		us.BeeperHSOrder == 0 && us.BeeperHSSuborder == 0 && us.BeeperHSOrderString.IsZero() &&
-		!us.ElementSoftFailed && us.StickyDurationTTL.Duration == 0
+		!us.ElementSoftFailed && us.StickyDurationRemaining.Duration == 0 && us.UnstableStickyDurationTTL.Duration == 0
 }

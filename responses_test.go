@@ -116,3 +116,20 @@ func TestRespCapabilities_MarshalJSON(t *testing.T) {
 	assert.Equal(t, string(marshaled), string(origData))
 	assert.Len(t, sampleObject.Capabilities.Custom, 1)
 }
+
+func TestSyncJoinedRoom_GetSticky(t *testing.T) {
+	const stable = `"sticky":{"events":[{"event_id":"$stable"}]}`
+	const unstable = `"msc4354_sticky":{"events":[{"event_id":"$unstable"}]}`
+	for data, want := range map[string]string{
+		"{" + stable + "}":                  "$stable",
+		"{" + unstable + "}":                "$unstable",
+		"{" + stable + "," + unstable + "}": "$stable",
+	} {
+		var room mautrix.SyncJoinedRoom
+		require.NoError(t, json.Unmarshal([]byte(data), &room))
+		events := room.GetSticky().Events
+		require.Len(t, events, 1)
+		assert.EqualValues(t, want, events[0].ID)
+	}
+	assert.Empty(t, (&mautrix.SyncJoinedRoom{}).GetSticky().Events)
+}

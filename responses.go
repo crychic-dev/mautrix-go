@@ -433,13 +433,23 @@ type SyncJoinedRoom struct {
 	Timeline    SyncTimeline    `json:"timeline,omitzero"`
 	Ephemeral   SyncEventsList  `json:"ephemeral,omitzero"`
 	AccountData SyncEventsList  `json:"account_data,omitzero"`
-	Sticky      SyncEventsList  `json:"msc4354_sticky,omitzero"`
+	Sticky      SyncEventsList  `json:"sticky,omitzero"`
+
+	UnstableSticky SyncEventsList `json:"msc4354_sticky,omitzero"`
 
 	UnreadNotifications *UnreadNotificationCounts `json:"unread_notifications,omitzero"`
 	// https://github.com/matrix-org/matrix-spec-proposals/pull/2654
 	MSC2654UnreadCount *int `json:"org.matrix.msc2654.unread_count,omitzero"`
 	// Beeper extension
 	BeeperInboxPreview *BeeperInboxPreviewEvent `json:"com.beeper.inbox.preview,omitzero"`
+}
+
+// GetSticky returns the sticky events of the room, preferring the stable field.
+func (sjr *SyncJoinedRoom) GetSticky() *SyncEventsList {
+	if len(sjr.Sticky.Events) > 0 {
+		return &sjr.Sticky
+	}
+	return &sjr.UnstableSticky
 }
 
 type UnreadNotificationCounts struct {
